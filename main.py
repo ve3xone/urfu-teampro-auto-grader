@@ -39,6 +39,13 @@ def get_env_int(name: str, default: int) -> int:
 STUDENT_SCORE = get_env_int("STUDENT_SCORE", 100)
 CURATOR_SCORE = get_env_int("CURATOR_SCORE", 100)
 LOOP_FLAG = os.environ.get("LOOP_FLAG", "False").lower() == "true"
+# повторы одного пользователя после неудачи, прежде чем перейти к следующему
+USER_RETRIES = 3
+USER_RETRY_DELAY = (120, 180)  # секунды
+
+
+class BadCredentialsError(Exception):
+    """Неверный логин/пароль — повторять бессмысленно (и Keycloak может заблокировать учётку)."""
 
 
 def make_session() -> requests.Session:
@@ -51,9 +58,8 @@ def make_session() -> requests.Session:
     return session
 
 
-def get_auth_code(username: str, password: str, client_id: str,
-                  redirect_uri: str) -> Tuple[Optional[str], requests.Session]:
-    session = make_session()
+def get_auth_code(session: requests.Session, username: str, password: str, client_id: str,
+                  redirect_uri: str) -> Optional[str]:
 
     # пореверсил пока хватит простых uuid4
     # TODO: потом ещё посмотрю
@@ -77,7 +83,7 @@ def get_auth_code(username: str, password: str, client_id: str,
         form = soup.find('form')
         if form is None:
             logging.error("[%s] Не найдена форма логина (HTTP %s).", username, response.status_code)
-            return None, session
+            return None
         action_url = str(form['action'])
         inputs = form.find_all('input')
         data = {inp['name']: inp.get('value', '') for inp in inputs if inp.get('name')}
@@ -93,19 +99,24 @@ def get_auth_code(username: str, password: str, client_id: str,
         code_data = parse_qs(fragment)
 
         if 'code' not in code_data:
-            logging.error("[%s] Ошибка авторизации: неверный логин или пароль.", username)
-            return None, session
+            # Keycloak на неверный пароль отдаёт 200 с формой заново; иное (5xx и т.п.) — временный сбой
+            if response.status_code == 200:
+                raise BadCredentialsError(username)
+            logging.error("[%s] Ошибка авторизации: HTTP %s без кода.", username, response.status_code)
+            return None
 
         code = code_data['code'][0]
         logging.info("[%s] Успешная авторизация.", username)
-        return code, session
+        return code
+    except BadCredentialsError:
+        raise
     except requests.RequestException as e:
         # сетевой сбой после всех ретраев — без простыни трейсбэка
         logging.error("[%s] Сетевая ошибка при получении auth code: %s", username, e)
-        return None, session
+        return None
     except Exception:
         logging.exception("[%s] Ошибка при получении auth code", username)
-        return None, session
+        return None
 
 
 def get_access_token(session: requests.Session, code: str, client_id: str, redirect_uri: str) -> Optional[str]:
@@ -195,8 +206,10 @@ def put_score(session: requests.Session, url: str, headers: dict[str, str], scor
 
 
 def grade_all(session: requests.Session, access_token: str, projects: list[dict[str, Any]],
-              student_score: int, curator_score: int) -> None:
+              student_score: int, curator_score: int) -> bool:
+    """True, если все оценки выставлены."""
     put_headers = {'Authorization': f'Bearer {access_token}'}
+    all_ok = True
 
     for project in projects:
         project_id = project['id']
@@ -207,11 +220,13 @@ def grade_all(session: requests.Session, access_token: str, projects: list[dict[
         iterations = session.get(iterations_url, headers=put_headers, timeout=TIMEOUT).json()
 
         for iteration in iterations:
-            grade_iteration(session, access_token, project_name, iteration, student_score, curator_score)
+            ok = grade_iteration(session, access_token, project_name, iteration, student_score, curator_score)
+            all_ok = all_ok and ok
+    return all_ok
 
 
 def grade_iteration(session: requests.Session, access_token: str, project_name: str,
-                    iteration: dict[str, Any], student_score: int, curator_score: int) -> None:
+                    iteration: dict[str, Any], student_score: int, curator_score: int) -> bool:
     put_headers = {'Authorization': f'Bearer {access_token}'}
     iter_id = iteration['id']
     iter_name = iteration['title']
@@ -225,14 +240,15 @@ def grade_iteration(session: requests.Session, access_token: str, project_name: 
     if today_date < begin_date:
         logging.info("[%s] [%s] Пропускаем итерацию (так как не наступило время для её оценки)",
                      project_name, iter_name)
-        return
+        return True
     if today_date > end_date:
         logging.info("[%s] [%s] Пропускаем итерацию (так как время для её оценки прошло)",
                      project_name, iter_name)
-        return
+        return True
 
-    if put_score(session, f'https://teamproject.urfu.ru/api/v2/iterations/{iter_id}/grades/curator',
-                 put_headers, curator_score):
+    all_ok = put_score(session, f'https://teamproject.urfu.ru/api/v2/iterations/{iter_id}/grades/curator',
+                       put_headers, curator_score)
+    if all_ok:
         logging.info("[%s] [%s] Выставлен балл куратору - оценка %d", project_name, iter_name, curator_score)
 
     students = [s for group in info_scores_iter.get('thematicGroups', []) for s in group.get('students', [])]
@@ -241,37 +257,64 @@ def grade_iteration(session: requests.Session, access_token: str, project_name: 
         if put_score(session, url, put_headers, student_score):
             logging.info("[%s] [%s] Студент %s - оценка %d",
                          project_name, iter_name, student['person']['fullname'], student_score)
+        else:
+            all_ok = False
+    return all_ok
 
 
-def process_user(credentials: dict[str, str]) -> None:
+def process_user(credentials: dict[str, str]) -> bool:
+    """True — пользователь обработан; False — временный сбой, стоит повторить."""
     username = credentials['username']
     password = credentials['password']
     client_id = 'teampro'
     redirect_uri = 'https://teamproject.urfu.ru/'
 
-    code, session = get_auth_code(username, password, client_id, redirect_uri)
-    if code is None:
-        logging.warning("Прерывание выполнения из-за ошибки авторизации.")
-        return
+    # with: закрыть пул соединений сразу, а не ждать GC — процесс живёт неделями
+    with make_session() as session:
+        code = get_auth_code(session, username, password, client_id, redirect_uri)
+        if code is None:
+            logging.warning("Прерывание выполнения из-за ошибки авторизации.")
+            return False
 
-    access_token = get_access_token(session, code, client_id, redirect_uri)
-    if not access_token:
-        logging.error("Оценка была не проставлена, так как не удалось получить токен.")
-        return
+        access_token = get_access_token(session, code, client_id, redirect_uri)
+        if not access_token:
+            logging.error("Оценка была не проставлена, так как не удалось получить токен.")
+            return False
 
-    year, term = get_current_period(session, access_token)
-    if not year:
-        logging.warning('Нету года.')
-        return
-    if not term:
-        logging.warning('Нету семестра.')
-        return
+        year, term = get_current_period(session, access_token)
+        if not year:
+            logging.warning('Нету года.')
+            return False
+        if not term:
+            logging.warning('Нету семестра.')
+            return False
 
-    projects = get_active_projects(session, access_token, year, term)
-    if not projects:
-        return
+        projects = get_active_projects(session, access_token, year, term)
+        if not projects:
+            # shortcut: ошибка запроса каталога тоже даёт [], её не повторяем; при частых сбоях — различать
+            return True
 
-    grade_all(session, access_token, projects, STUDENT_SCORE, CURATOR_SCORE)
+        return grade_all(session, access_token, projects, STUDENT_SCORE, CURATOR_SCORE)
+
+
+def process_user_with_retries(credentials: dict[str, str]) -> None:
+    username = credentials.get('username')
+    for attempt in range(1, USER_RETRIES + 2):  # первая попытка + USER_RETRIES повторов
+        try:
+            if process_user(credentials):
+                return
+        except BadCredentialsError:
+            logging.error("[%s] Ошибка авторизации: неверный логин или пароль. Повторять не будем.", username)
+            return
+        except Exception:
+            logging.exception("[%s] Необработанная ошибка", username)
+        if attempt > USER_RETRIES:
+            break
+        delay = _rng.uniform(*USER_RETRY_DELAY)
+        logging.warning("[%s] Попытка %d/%d не удалась. Повтор через %.0f секунд.",
+                        username, attempt, USER_RETRIES + 1, delay)
+        time.sleep(delay)
+    logging.error("[%s] Все %d попыток не удались, переходим к следующему.", username, USER_RETRIES + 1)
 
 
 def check_connection(url: str = "https://www.ya.ru") -> bool:
@@ -287,11 +330,7 @@ def run_once(users: list[dict[str, str]]) -> None:
         logging.error('Интернет не доступен.')
         return
     for credentials in users:
-        try:
-            process_user(credentials)
-        except Exception:
-            # ошибка одного пользователя не должна ронять весь цикл
-            logging.exception("[%s] Необработанная ошибка", credentials.get('username'))
+        process_user_with_retries(credentials)
         # чуть подождать между пользователями
         if len(users) > 1:
             delay_users = _rng.uniform(5, 30)
