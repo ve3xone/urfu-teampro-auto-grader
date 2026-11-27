@@ -21,7 +21,7 @@ logging.basicConfig(
 
 # без таймаута requests может висеть вечно
 TIMEOUT = 30
-# SystemRandom: паузы-джиттер, криптостойкость не нужна, но так bandit B311 молчит без подавления
+# SystemRandom ради bandit B311: для пауз криптостойкость не нужна, зато не нужно и подавление
 _rng = random.SystemRandom()
 
 
@@ -45,12 +45,12 @@ USER_RETRY_DELAY = (120, 180)  # секунды
 
 
 class BadCredentialsError(Exception):
-    """Неверный логин/пароль — повторять бессмысленно (и Keycloak может заблокировать учётку)."""
+    """Неверный логин или пароль. Повторять бессмысленно, а Keycloak может заблокировать учётку."""
 
 
 def make_session() -> requests.Session:
-    # keys.urfu.ru периодически рвёт TLS-рукопожатие (SSLEOFError) и бывают сбои DNS —
-    # повторяем запрос с паузами 0, 4, 8, 16, 32 с вместо пропуска всего цикла на 5 часов
+    # keys.urfu.ru иногда рвёт TLS-рукопожатие (SSLEOFError), бывают и сбои DNS.
+    # Повторяем запрос с паузами 0, 4, 8, 16, 32 с, чтобы не пропускать весь цикл на 5 часов
     retry = Retry(total=5, backoff_factor=2, status_forcelist=(502, 503, 504))
     session = requests.Session()
     adapter = HTTPAdapter(max_retries=retry)
@@ -99,7 +99,7 @@ def get_auth_code(session: requests.Session, username: str, password: str, clien
         code_data = parse_qs(fragment)
 
         if 'code' not in code_data:
-            # Keycloak на неверный пароль отдаёт 200 с формой заново; иное (5xx и т.п.) — временный сбой
+            # на неверный пароль Keycloak снова отдаёт форму с кодом 200, остальное (5xx и т.п.) считаем временным сбоем
             if response.status_code == 200:
                 raise BadCredentialsError(username)
             logging.error("[%s] Ошибка авторизации: HTTP %s без кода.", username, response.status_code)
@@ -111,7 +111,7 @@ def get_auth_code(session: requests.Session, username: str, password: str, clien
     except BadCredentialsError:
         raise
     except requests.RequestException as e:
-        # сетевой сбой после всех ретраев — без простыни трейсбэка
+        # сеть не ответила и после всех ретраев: пишем одну строку вместо трейсбэка
         logging.error("[%s] Сетевая ошибка при получении auth code: %s", username, e)
         return None
     except Exception:
@@ -185,12 +185,12 @@ def get_iteration_scores(session: requests.Session, access_token: str, iteration
 
 
 def get_date_from_dict(info_scores_iter: dict[str, Any], key: str) -> date:
-    """Функция для безопасного получения даты (нет даты — считаем сегодня)"""
+    """Безопасно достаёт дату; если её нет, возвращает сегодняшнюю."""
     date_str = (info_scores_iter.get('iteration') or {}).get('gradingPeriod', {}).get(key)
     if isinstance(date_str, str):
         return datetime.strptime(date_str, '%Y-%m-%d').date()
-    # date.today() здесь, а не в дефолте аргумента: дефолт вычислялся один раз при старте
-    # и в режиме LOOP_FLAG застывал на дате запуска
+    # date.today() вызываем здесь, а не в дефолте аргумента: дефолт считался один раз при старте
+    # и в режиме LOOP_FLAG навсегда оставался датой запуска
     return date.today()
 
 
@@ -263,13 +263,13 @@ def grade_iteration(session: requests.Session, access_token: str, project_name: 
 
 
 def process_user(credentials: dict[str, str]) -> bool:
-    """True — пользователь обработан; False — временный сбой, стоит повторить."""
+    """True: пользователь обработан. False: временный сбой, стоит повторить."""
     username = credentials['username']
     password = credentials['password']
     client_id = 'teampro'
     redirect_uri = 'https://teamproject.urfu.ru/'
 
-    # with: закрыть пул соединений сразу, а не ждать GC — процесс живёт неделями
+    # with закрывает пул соединений сразу, не дожидаясь GC: процесс живёт неделями
     with make_session() as session:
         code = get_auth_code(session, username, password, client_id, redirect_uri)
         if code is None:
@@ -291,7 +291,7 @@ def process_user(credentials: dict[str, str]) -> bool:
 
         projects = get_active_projects(session, access_token, year, term)
         if not projects:
-            # shortcut: ошибка запроса каталога тоже даёт [], её не повторяем; при частых сбоях — различать
+            # shortcut: ошибка запроса каталога тоже даёт [] и не повторяется; если такие сбои участятся, различать их
             return True
 
         return grade_all(session, access_token, projects, STUDENT_SCORE, CURATOR_SCORE)
@@ -327,7 +327,7 @@ def check_connection(url: str = "https://www.ya.ru") -> bool:
 
 def run_once(users: list[dict[str, str]]) -> None:
     if not check_connection():
-        logging.error('Интернет не доступен.')
+        logging.error('Интернет недоступен.')
         return
     for credentials in users:
         process_user_with_retries(credentials)

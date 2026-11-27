@@ -1,4 +1,4 @@
-"""Тесты main.py: фейковый сервер вместо keys.urfu.ru / teamproject.urfu.ru, реальные запросы не уходят."""
+"""Тесты main.py. Вместо keys.urfu.ru и teamproject.urfu.ru работает фейковый сервер, наружу запросы не уходят."""
 import json
 import socket
 import sys
@@ -15,13 +15,13 @@ import requests
 import requests.adapters
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import main  # noqa: E402 — путь к модулю добавляется строкой выше
+import main  # noqa: E402 (путь к модулю добавляется строкой выше)
 
 
 class FakeApi(BaseHTTPRequestHandler):
-    """Минимальная имитация Keycloak + teampro API. Поведение задаётся атрибутами класса."""
+    """Минимальная имитация Keycloak и API teampro. Поведение настраивается атрибутами класса."""
 
-    protocol_version = "HTTP/1.1"  # keep-alive: иначе незакрытые соединения не увидеть
+    protocol_version = "HTTP/1.1"  # keep-alive, иначе незакрытые соединения не заметить
     login_ok = True
     put_status = 200
     live = 0
@@ -38,7 +38,7 @@ class FakeApi(BaseHTTPRequestHandler):
         with FakeApi.lock:
             FakeApi.live -= 1
 
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 — имя параметра из базового класса
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 (имя параметра задано базовым классом)
         pass
 
     def _send(self, body: str, status: int = 200, headers: dict[str, str] | None = None) -> None:
@@ -101,7 +101,7 @@ def api(monkeypatch: pytest.MonkeyPatch) -> Iterator[int]:
     real_make = main.make_session
 
     def make_local() -> requests.Session:
-        # все https://<host>/path уводим на локальный http-сервер, остальное — как в main
+        # все https://<host>/path уводим на локальный http-сервер, остальное работает как в main
         s = real_make()
         real_request = s.request
 
@@ -110,7 +110,7 @@ def api(monkeypatch: pytest.MonkeyPatch) -> Iterator[int]:
                 url = f"http://127.0.0.1:{port}/" + url.split("/", 3)[3]
             return real_request(method, url, *a, **k)
 
-        setattr(s, "request", request)  # noqa: B010 — mypy не даёт присвоить метод напрямую
+        setattr(s, "request", request)  # noqa: B010 (mypy не даёт присвоить метод напрямую)
         return s
 
     monkeypatch.setattr(main, "make_session", make_local)
