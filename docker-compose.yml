@@ -3,9 +3,21 @@ services:
     build: .
     container_name: urfu_teampro_auto_grader
     restart: unless-stopped
+    # процесс занимает ~40 МБ и почти всё время спит; лимиты страхуют от утечек и зависаний за месяцы работы
+    mem_limit: 256m
+    cpus: 0.5
+    logging:  # без ротации docker-лог растёт бесконечно
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    dns:  # Yandex DNS на случай, если DNS хоста не резолвит keys.urfu.ru
+      - 77.88.8.8
+      - 77.88.8.1
     volumes:
       - ./credentials.json:/app/credentials.json:ro
     environment:
       - STUDENT_SCORE=100
       - CURATOR_SCORE=100
+      - LOOP_FLAG=true
       - PYTHONUNBUFFERED=1  # чтоб лог сразу шел в консоль
