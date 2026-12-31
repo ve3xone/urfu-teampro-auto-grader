@@ -297,8 +297,29 @@ def get_date_from_dict(info_scores_iter: dict[str, Any], key: str) -> date:
     return parsed or urfu_today()
 
 
+def grading_opened(info_scores_iter: dict[str, Any]) -> bool | None:
+    """Флаг isGradingOpened из ответа портала или None, если флага нет."""
+    iteration = info_scores_iter.get("iteration")
+    flag = iteration.get("isGradingOpened") if isinstance(iteration, dict) else None
+    return flag if isinstance(flag, bool) else None
+
+
 def in_grading_period(info_scores_iter: dict[str, Any], label: str) -> bool:
-    """Идёт ли сейчас период оценивания итерации."""
+    """Открыто ли сейчас оценивание итерации.
+
+    Портал сам сообщает это флагом isGradingOpened, и он надёжнее дат.
+    Если флага нет, сверяем даты периода оценивания.
+    """
+    opened = grading_opened(info_scores_iter)
+    if opened is None:
+        return in_grading_dates(info_scores_iter, label)
+    if not opened:
+        log.info("%s Пропускаем итерацию (оценивание закрыто)", label)
+    return opened
+
+
+def in_grading_dates(info_scores_iter: dict[str, Any], label: str) -> bool:
+    """Попадает ли сегодняшняя дата в период оценивания итерации."""
     today = urfu_today()
     if today < get_date_from_dict(info_scores_iter, "beginning"):
         log.info("%s Пропускаем итерацию (её оценка ещё не началась)", label)
@@ -498,10 +519,13 @@ class Grader(NamedTuple):
         self, iter_id: object, label: str, info: dict[str, Any]
     ) -> Result:
         """Ставит оценку куратору и всем студентам итерации."""
-        score = self.settings.curator_score
-        result = self.put_score(f"iterations/{iter_id}/grades/curator", score)
-        if result is Result.OK:
-            log.info("%s Выставлен балл куратору - оценка %d", label, score)
+        curator = info.get("curator")
+        result = self.set_score(
+            f"iterations/{iter_id}/grades/curator",
+            curator.get("score") if isinstance(curator, dict) else None,
+            self.settings.curator_score,
+            f"{label} Куратор",
+        )
         for student in iteration_students(info):
             result = max(result, self.grade_student(iter_id, label, student))
         return result
@@ -516,11 +540,23 @@ class Grader(NamedTuple):
         if student_id is None:
             log.warning("%s Студент %s без studentId, пропускаем", label, name)
             return Result.FAILED
-        score = self.settings.student_score
-        path = f"iterations/{iter_id}/grades/students/{student_id}"
+        return self.set_score(
+            f"iterations/{iter_id}/grades/students/{student_id}",
+            student.get("score"),
+            self.settings.student_score,
+            f"{label} Студент {name or student_id}",
+        )
+
+    def set_score(self, path: str, current: object, score: int, who: str) -> Result:
+        """Ставит оценку, если сейчас стоит другая; who нужен для лога."""
+        # повторный PUT того же балла каждые 5-6 часов ничего не меняет,
+        # только лишний раз дёргает портал
+        if current == score:
+            log.info("%s - оценка %d уже стоит", who, score)
+            return Result.OK
         result = self.put_score(path, score)
         if result is Result.OK:
-            log.info("%s Студент %s - оценка %d", label, name or student_id, score)
+            log.info("%s - оценка %d", who, score)
         return result
 
 

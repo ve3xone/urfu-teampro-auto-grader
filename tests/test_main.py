@@ -368,6 +368,48 @@ def test_student_without_id(settings: main.Settings, api: Configure) -> None:
     assert put_paths() == GRADED
 
 
+def test_already_set_scores_are_not_sent_again(
+    settings: main.Settings, api: Configure
+) -> None:
+    """Балл, который уже стоит, повторно не отправляется."""
+    graded = scores("2000-01-01", "2999-01-01", [{**s, "score": 100} for s in STUDENTS])
+    assert isinstance(graded, dict)
+    graded["curator"] = {"score": 100}
+    graded["thematicGroups"][0]["students"][1]["score"] = 90
+    api(scores={**FakeApi.scores, "now": graded})
+    assert main.process_user(CREDS, settings) is Result.OK
+    assert put_paths() == [GRADED[2]]
+    FakeApi.puts.clear()
+    assert main.process_user(CREDS, settings._replace(curator_score=90)) is Result.OK
+    assert put_paths() == [GRADED[0], GRADED[2]]
+
+
+@pytest.mark.parametrize(
+    ("opened", "dates", "graded"),
+    [
+        (False, ("2000-01-01", "2999-01-01"), False),
+        (True, ("2000-01-01", "2000-02-01"), True),
+        (None, ("2000-01-01", "2999-01-01"), True),
+    ],
+)
+def test_portal_flag_beats_dates(
+    settings: main.Settings,
+    api: Configure,
+    *,
+    opened: bool | None,
+    dates: tuple[str, str],
+    graded: bool,
+) -> None:
+    """isGradingOpened от портала важнее дат; без флага сверяем даты."""
+    now = scores(*dates)
+    assert isinstance(now, dict)
+    if opened is not None:
+        now["iteration"]["isGradingOpened"] = opened
+    api(scores={**FakeApi.scores, "now": now})
+    assert main.process_user(CREDS, settings) is Result.OK
+    assert put_paths() == (GRADED if graded else [])
+
+
 def test_iteration_without_groups_grades_curator(
     settings: main.Settings, api: Configure
 ) -> None:
